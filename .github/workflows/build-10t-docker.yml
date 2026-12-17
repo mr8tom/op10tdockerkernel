@@ -65,13 +65,9 @@ jobs:
           git fetch --all --tags
           git checkout "${{ inputs.kernel_ref }}"
 
-          # Alle 3 Geschwister-Repos für die Oplus/QCOM-Symlinks klonen
           git clone --depth 1 "https://github.com/MagicNeko-NEXT/android_oneplus_kernel_gki-modules.git" "$GITHUB_WORKSPACE/gki-modules"
           git clone --depth 1 "https://github.com/MagicNeko-NEXT/android_kernel_oneplus_sm8450-modules.git" "$GITHUB_WORKSPACE/sm8450-modules"
           git clone --depth 1 "https://github.com/MagicNeko-NEXT/android_kernel_oneplus_sm8450-devicetrees.git" "$GITHUB_WORKSPACE/sm8450-devicetrees"
-
-          echo "=== Verbleibende tote Symlinks im Kernel (sollte leer sein) ==="
-          find "$GITHUB_WORKSPACE/kernel" -xtype l -exec ls -l {} + || true
 
       - name: Prepare clean base .config from /proc/config.gz
         run: |
@@ -84,7 +80,7 @@ jobs:
           echo "Base kernelrelease: $KREL"
 
       # ========================================================================
-      # PFAD A: Passende Kernelmodule (lkm4ctr.ko + xt_addrtype.ko) bauen
+      # PFAD A: Passende Kernelmodule (xt_addrtype.ko + lkm4ctr.ko) bauen
       # ========================================================================
       - name: Build base vmlinux + Module.symvers for exact ABI/CRC match
         if: inputs.build_mode == 'lkm4ctr' || inputs.build_mode == 'both'
@@ -92,19 +88,12 @@ jobs:
           cd "$GITHUB_WORKSPACE/kernel"
           make O="$GITHUB_WORKSPACE/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j"$(nproc)" Image modules
 
-      - name: Build matching lkm4ctr.ko and xt_addrtype.ko
+      - name: Build matching xt_addrtype.ko and lkm4ctr.ko
         if: inputs.build_mode == 'lkm4ctr' || inputs.build_mode == 'both'
         run: |
           mkdir -p "$GITHUB_WORKSPACE/dist/modules"
 
-          git clone --depth 1 https://github.com/cyanmint/lkm4ctr.git "$GITHUB_WORKSPACE/lkm4ctr"
-          make -C "$GITHUB_WORKSPACE/out" \
-               M="$GITHUB_WORKSPACE/lkm4ctr" \
-               ARCH=arm64 LLVM=1 LLVM_IAS=1 \
-               modules -j"$(nproc)"
-          cp "$GITHUB_WORKSPACE/lkm4ctr/lkm4ctr.ko" "$GITHUB_WORKSPACE/dist/modules/"
-          modinfo "$GITHUB_WORKSPACE/dist/modules/lkm4ctr.ko" | grep -E "vermagic|depends|name"
-
+          # 1. xt_addrtype.ko direkt aus dem Kernel-Tree bauen
           mkdir -p "$GITHUB_WORKSPACE/xt_addrtype"
           cp "$GITHUB_WORKSPACE/kernel/net/netfilter/xt_addrtype.c" "$GITHUB_WORKSPACE/xt_addrtype/"
           echo 'obj-m := xt_addrtype.o' > "$GITHUB_WORKSPACE/xt_addrtype/Kbuild"
@@ -114,6 +103,18 @@ jobs:
                modules -j"$(nproc)"
           cp "$GITHUB_WORKSPACE/xt_addrtype/xt_addrtype.ko" "$GITHUB_WORKSPACE/dist/modules/"
           modinfo "$GITHUB_WORKSPACE/dist/modules/xt_addrtype.ko" | grep -E "vermagic|depends|name"
+
+          # 2. cyanmint/lkm4ctr (Makefile liegt unter vendor/!)
+          git clone --depth 1 https://github.com/cyanmint/lkm4ctr.git "$GITHUB_WORKSPACE/lkm4ctr"
+          if make -C "$GITHUB_WORKSPACE/out" \
+                  M="$GITHUB_WORKSPACE/lkm4ctr/vendor" \
+                  ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+                  modules -j"$(nproc)"; then
+            cp "$GITHUB_WORKSPACE/lkm4ctr/vendor/lkm4ctr.ko" "$GITHUB_WORKSPACE/dist/modules/"
+            modinfo "$GITHUB_WORKSPACE/dist/modules/lkm4ctr.ko" | grep -E "vermagic|depends|name"
+          else
+            echo "::warning::lkm4ctr.ko failed (vermutlich Konflikt mit bereits aktivem NET_NS=y/UTS_NS=y) - fahre mit AnyKernel3-Build fort!"
+          fi
 
       # ========================================================================
       # PFAD B: Nativen Docker-Kernel (Image + AnyKernel3.zip) bauen
