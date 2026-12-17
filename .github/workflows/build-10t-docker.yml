@@ -20,10 +20,6 @@ on:
         description: "Exakter Commit (aus uname -r)"
         required: true
         default: "d4e85b9de5e5f4235945e11a20441c679962e28b"
-      gki_modules_repo:
-        description: "Companion gki-modules Repo (owner/name)"
-        required: true
-        default: "MagicNeko-NEXT/android_oneplus_kernel_gki-modules"
       aosp_clang_rev:
         description: "AOSP Clang Revision (aus /proc/version)"
         required: true
@@ -62,17 +58,19 @@ jobs:
           echo "$GITHUB_WORKSPACE/clang/bin" >> "$GITHUB_PATH"
           "$GITHUB_WORKSPACE/clang/bin/clang" --version
 
-      - name: Checkout PixelOS 17 Kernel + gki-modules companion repo
+      - name: Checkout PixelOS 17 Kernel + all 3 companion repos
         run: |
           git clone "https://github.com/${{ inputs.kernel_repo }}.git" "$GITHUB_WORKSPACE/kernel"
           cd "$GITHUB_WORKSPACE/kernel"
           git fetch --all --tags
           git checkout "${{ inputs.kernel_ref }}"
 
-          # Symlinks wie drivers/base/touchpanel_notify zeigen auf ../../../gki-modules/...
-          git clone --depth 1 "https://github.com/${{ inputs.gki_modules_repo }}.git" "$GITHUB_WORKSPACE/gki-modules"
+          # Alle 3 Geschwister-Repos für die Oplus/QCOM-Symlinks klonen
+          git clone --depth 1 "https://github.com/MagicNeko-NEXT/android_oneplus_kernel_gki-modules.git" "$GITHUB_WORKSPACE/gki-modules"
+          git clone --depth 1 "https://github.com/MagicNeko-NEXT/android_kernel_oneplus_sm8450-modules.git" "$GITHUB_WORKSPACE/sm8450-modules"
+          git clone --depth 1 "https://github.com/MagicNeko-NEXT/android_kernel_oneplus_sm8450-devicetrees.git" "$GITHUB_WORKSPACE/sm8450-devicetrees"
 
-          echo "=== Verbleibende tote Symlinks im Kernel (falls vorhanden) ==="
+          echo "=== Verbleibende tote Symlinks im Kernel (sollte leer sein) ==="
           find "$GITHUB_WORKSPACE/kernel" -xtype l -exec ls -l {} + || true
 
       - name: Prepare clean base .config from /proc/config.gz
