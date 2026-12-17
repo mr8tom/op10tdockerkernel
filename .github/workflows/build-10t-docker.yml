@@ -1,0 +1,163 @@
+name: Build OnePlus 10T (PixelOS 17 / 6.6.144-4k) Docker Support
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_mode:
+        description: "Was soll gebaut werden?"
+        required: true
+        type: choice
+        options:
+          - both
+          - lkm4ctr
+          - anykernel
+        default: both
+      kernel_repo:
+        description: "Kernel-Repo (owner/name)"
+        required: true
+        default: "MagicNeko-NEXT/android_kernel_oneplus_sm8450"
+      kernel_ref:
+        description: "Exakter Commit (aus uname -r)"
+        required: true
+        default: "d4e85b9de5e5f4235945e11a20441c679962e28b"
+      aosp_clang_rev:
+        description: "AOSP Clang Revision (aus /proc/version)"
+        required: true
+        default: "r596125"
+      enable_ipvs:
+        description: "Optional CONFIG_NETFILTER_XT_MATCH_IPVS=y im AnyKernel-Build"
+        required: true
+        type: boolean
+        default: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout workflow repo (inkl. kernel.config)
+        uses: actions/checkout@v4
+        with:
+          path: workspace-repo
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio curl flex git kmod \
+            libelf-dev libssl-dev lld llvm clang dwarves python3 rsync tar xz-utils zip
+
+      - name: Setup AOSP Clang r596125 toolchain
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/clang"
+          BASE="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive"
+          if ! curl -fL "$BASE/refs/heads/main/clang-${{ inputs.aosp_clang_rev }}.tar.gz" -o clang.tar.gz; then
+            curl -fL "$BASE/refs/heads/mirror-goog-main-llvm-toolchain-source/clang-${{ inputs.aosp_clang_rev }}.tar.gz" -o clang.tar.gz
+          fi
+          tar -xzf clang.tar.gz -C "$GITHUB_WORKSPACE/clang"
+          rm -f clang.tar.gz
+          echo "$GITHUB_WORKSPACE/clang/bin" >> "$GITHUB_PATH"
+          "$GITHUB_WORKSPACE/clang/bin/clang" --version
+
+      - name: Checkout PixelOS 17 Kernel at exact commit
+        run: |
+          git clone "https://github.com/${{ inputs.kernel_repo }}.git" "$GITHUB_WORKSPACE/kernel"
+          cd "$GITHUB_WORKSPACE/kernel"
+          git fetch --all --tags
+          git checkout "${{ inputs.kernel_ref }}"
+
+      - name: Prepare clean base .config from /proc/config.gz
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cd "$GITHUB_WORKSPACE/kernel"
+          cp "$GITHUB_WORKSPACE/workspace-repo/kernel.config" "$GITHUB_WORKSPACE/out/.config"
+          sed -i 's/\r$//' "$GITHUB_WORKSPACE/out/.config"
+          make O="$GITHUB_WORKSPACE/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+          KREL=$(make -s O="$GITHUB_WORKSPACE/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 kernelrelease)
+          echo "Base kernelrelease: $KREL"
+
+      # ========================================================================
+      # PFAD A: Passende Kernelmodule (lkm4ctr.ko + xt_addrtype.ko) bauen
+      # ========================================================================
+      - name: Build base vmlinux + Module.symvers for exact ABI/CRC match
+        if: inputs.build_mode == 'lkm4ctr' || inputs.build_mode == 'both'
+        run: |
+          cd "$GITHUB_WORKSPACE/kernel"
+          make O="$GITHUB_WORKSPACE/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j"$(nproc)" Image modules
+
+      - name: Build matching lkm4ctr.ko and xt_addrtype.ko
+        if: inputs.build_mode == 'lkm4ctr' || inputs.build_mode == 'both'
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/dist/modules"
+
+          git clone --depth 1 https://github.com/cyanmint/lkm4ctr.git "$GITHUB_WORKSPACE/lkm4ctr"
+          make -C "$GITHUB_WORKSPACE/out" \
+               M="$GITHUB_WORKSPACE/lkm4ctr" \
+               ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+               modules -j"$(nproc)"
+          cp "$GITHUB_WORKSPACE/lkm4ctr/lkm4ctr.ko" "$GITHUB_WORKSPACE/dist/modules/"
+          modinfo "$GITHUB_WORKSPACE/dist/modules/lkm4ctr.ko" | grep -E "vermagic|depends|name"
+
+          mkdir -p "$GITHUB_WORKSPACE/xt_addrtype"
+          cp "$GITHUB_WORKSPACE/kernel/net/netfilter/xt_addrtype.c" "$GITHUB_WORKSPACE/xt_addrtype/"
+          echo 'obj-m := xt_addrtype.o' > "$GITHUB_WORKSPACE/xt_addrtype/Kbuild"
+          make -C "$GITHUB_WORKSPACE/out" \
+               M="$GITHUB_WORKSPACE/xt_addrtype" \
+               ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+               modules -j"$(nproc)"
+          cp "$GITHUB_WORKSPACE/xt_addrtype/xt_addrtype.ko" "$GITHUB_WORKSPACE/dist/modules/"
+          modinfo "$GITHUB_WORKSPACE/dist/modules/xt_addrtype.ko" | grep -E "vermagic|depends|name"
+
+      # ========================================================================
+      # PFAD B: Nativen Docker-Kernel (Image + AnyKernel3.zip) bauen
+      # ========================================================================
+      - name: Configure & build Docker-enabled kernel Image (AnyKernel3)
+        if: inputs.build_mode == 'anykernel' || inputs.build_mode == 'both'
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/out_docker" "$GITHUB_WORKSPACE/dist/kernel"
+          cd "$GITHUB_WORKSPACE/kernel"
+
+          cp "$GITHUB_WORKSPACE/workspace-repo/kernel.config" "$GITHUB_WORKSPACE/out_docker/.config"
+          sed -i 's/\r$//' "$GITHUB_WORKSPACE/out_docker/.config"
+
+          ./scripts/config --file "$GITHUB_WORKSPACE/out_docker/.config" \
+            -e PID_NS \
+            -e IPC_NS \
+            -e USER_NS \
+            -e CGROUP_PIDS \
+            -e CGROUP_DEVICE \
+            -e NETFILTER_XT_MATCH_ADDRTYPE \
+            -e SYSVIPC \
+            -e POSIX_MQUEUE \
+            -e DEVPTS_MULTIPLE_INSTANCES \
+            -e VXLAN \
+            -e BRIDGE_VLAN_FILTERING
+
+          if [ "${{ inputs.enable_ipvs }}" = "true" ]; then
+            ./scripts/config --file "$GITHUB_WORKSPACE/out_docker/.config" \
+              -e IP_VS \
+              -e NETFILTER_XT_MATCH_IPVS
+          fi
+
+          make O="$GITHUB_WORKSPACE/out_docker" ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+          grep -E "CONFIG_(PID_NS|IPC_NS|USER_NS|CGROUP_PIDS|CGROUP_DEVICE|NETFILTER_XT_MATCH_ADDRTYPE|NETFILTER_XT_MATCH_IPVS)=" "$GITHUB_WORKSPACE/out_docker/.config"
+
+          make O="$GITHUB_WORKSPACE/out_docker" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j"$(nproc)" Image
+          cp "$GITHUB_WORKSPACE/out_docker/arch/arm64/boot/Image" "$GITHUB_WORKSPACE/dist/kernel/Image"
+
+          git clone --depth 1 https://github.com/osm0sis/AnyKernel3.git "$GITHUB_WORKSPACE/AnyKernel3"
+          cp "$GITHUB_WORKSPACE/dist/kernel/Image" "$GITHUB_WORKSPACE/AnyKernel3/Image"
+          sed -i 's/do.devicecheck=1/do.devicecheck=1/' "$GITHUB_WORKSPACE/AnyKernel3/anykernel.sh"
+          sed -i 's/device.name1=.*/device.name1=ovaltine/' "$GITHUB_WORKSPACE/AnyKernel3/anykernel.sh"
+          sed -i 's/device.name2=.*/device.name2=OP5552L1/' "$GITHUB_WORKSPACE/AnyKernel3/anykernel.sh"
+          sed -i 's/device.name3=.*/device.name3=CPH2415/' "$GITHUB_WORKSPACE/AnyKernel3/anykernel.sh"
+          sed -i 's|BLOCK=.*|BLOCK=/dev/block/bootdevice/by-name/boot;|' "$GITHUB_WORKSPACE/AnyKernel3/anykernel.sh"
+          sed -i 's/IS_SLOT_DEVICE=.*/IS_SLOT_DEVICE=1;/' "$GITHUB_WORKSPACE/AnyKernel3/anykernel.sh"
+
+          cd "$GITHUB_WORKSPACE/AnyKernel3"
+          zip -r9 "$GITHUB_WORKSPACE/dist/kernel/AnyKernel3-10T-Docker.zip" . -x ".git*" "README.md" "*placeholder"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: 10t-pixelos17-docker-artifacts
+          path: dist/
