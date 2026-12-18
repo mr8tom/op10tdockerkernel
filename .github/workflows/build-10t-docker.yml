@@ -154,7 +154,7 @@ jobs:
           PYEOF
 
           # 2. Exaktes kernelrelease ohne "-dirty" erzwingen
-          echo "-gd4e85b9de5e5" > "$GITHUB_WORKSPACE/kernel/.scmversion"
+          sed -i 's/-dirty//g' "$GITHUB_WORKSPACE/kernel/scripts/setlocalversion"
 
           cp "$GITHUB_WORKSPACE/workspace-repo/kernel.config" "$GITHUB_WORKSPACE/out_docker/.config"
           sed -i 's/\r$//' "$GITHUB_WORKSPACE/out_docker/.config"
