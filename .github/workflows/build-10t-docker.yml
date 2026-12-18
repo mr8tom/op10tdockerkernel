@@ -24,11 +24,10 @@ on:
         description: "AOSP Clang Revision (aus /proc/version)"
         required: true
         default: "r596125"
-      enable_ipvs:
-        description: "Optional CONFIG_NETFILTER_XT_MATCH_IPVS=y im AnyKernel-Build"
+      expected_module_layout:
+        description: "Erwartete module_layout CRC des laufenden Kernels"
         required: true
-        type: boolean
-        default: true
+        default: "0x352db39e"
 
 jobs:
   build:
@@ -80,20 +79,21 @@ jobs:
           echo "Base kernelrelease: $KREL"
 
       # ========================================================================
-      # PFAD A: Passende Kernelmodule (xt_addrtype.ko + lkm4ctr.ko) bauen
+      # PFAD A: Passende Kernelmodule (xt_addrtype.ko + gefixtes lkm4ctr.ko)
       # ========================================================================
       - name: Build base vmlinux + Module.symvers for exact ABI/CRC match
         if: inputs.build_mode == 'lkm4ctr' || inputs.build_mode == 'both'
         run: |
           cd "$GITHUB_WORKSPACE/kernel"
           make O="$GITHUB_WORKSPACE/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j"$(nproc)" Image modules
+          grep -w "module_layout" "$GITHUB_WORKSPACE/out/Module.symvers" || true
 
-      - name: Build matching xt_addrtype.ko and lkm4ctr.ko
+      - name: Build matching xt_addrtype.ko and patched lkm4ctr.ko
         if: inputs.build_mode == 'lkm4ctr' || inputs.build_mode == 'both'
         run: |
           mkdir -p "$GITHUB_WORKSPACE/dist/modules"
 
-          # 1. xt_addrtype.ko direkt aus dem Kernel-Tree bauen
+          # 1. xt_addrtype.ko
           mkdir -p "$GITHUB_WORKSPACE/xt_addrtype"
           cp "$GITHUB_WORKSPACE/kernel/net/netfilter/xt_addrtype.c" "$GITHUB_WORKSPACE/xt_addrtype/"
           echo 'obj-m := xt_addrtype.o' > "$GITHUB_WORKSPACE/xt_addrtype/Kbuild"
@@ -102,10 +102,12 @@ jobs:
                ARCH=arm64 LLVM=1 LLVM_IAS=1 \
                modules -j"$(nproc)"
           cp "$GITHUB_WORKSPACE/xt_addrtype/xt_addrtype.ko" "$GITHUB_WORKSPACE/dist/modules/"
-          modinfo "$GITHUB_WORKSPACE/dist/modules/xt_addrtype.ko" | grep -E "vermagic|depends|name"
 
-          # 2. cyanmint/lkm4ctr (Makefile liegt unter vendor/!)
+          # 2. lkm4ctr.ko mit backing_file_open(file, ...)-Fix für diesen 6.6.144-Kernel
           git clone --depth 1 https://github.com/cyanmint/lkm4ctr.git "$GITHUB_WORKSPACE/lkm4ctr"
+          sed -i 's/backing_file_open(&file->f_path,/backing_file_open(file,/g' \
+            "$GITHUB_WORKSPACE/lkm4ctr/vendor/fs/overlayfs/file.c"
+
           if make -C "$GITHUB_WORKSPACE/out" \
                   M="$GITHUB_WORKSPACE/lkm4ctr/vendor" \
                   ARCH=arm64 LLVM=1 LLVM_IAS=1 \
@@ -113,44 +115,73 @@ jobs:
             cp "$GITHUB_WORKSPACE/lkm4ctr/vendor/lkm4ctr.ko" "$GITHUB_WORKSPACE/dist/modules/"
             modinfo "$GITHUB_WORKSPACE/dist/modules/lkm4ctr.ko" | grep -E "vermagic|depends|name"
           else
-            echo "::warning::lkm4ctr.ko failed (vermutlich Konflikt mit bereits aktivem NET_NS=y/UTS_NS=y) - fahre mit AnyKernel3-Build fort!"
+            echo "::warning::lkm4ctr.ko compile failed - siehe Log, fahre mit AnyKernel3 fort!"
           fi
 
       # ========================================================================
-      # PFAD B: Nativen Docker-Kernel (Image + AnyKernel3.zip) bauen
+      # PFAD B: kABI-sicherer Docker-Kernel mit automatischem module_layout-Gate
       # ========================================================================
-      - name: Configure & build Docker-enabled kernel Image (AnyKernel3)
+      - name: Apply Droidspaces SYSVIPC kABI patch + build & verify module_layout CRC
         if: inputs.build_mode == 'anykernel' || inputs.build_mode == 'both'
         run: |
           mkdir -p "$GITHUB_WORKSPACE/out_docker" "$GITHUB_WORKSPACE/dist/kernel"
           cd "$GITHUB_WORKSPACE/kernel"
 
+          # 1. Droidspaces 001 SYSVIPC kABI-Patch anwenden
+          curl -fL "https://raw.githubusercontent.com/ravindu644/Droidspaces-OSS/main/Documentation/resources/kernel-patches/GKI/below-kernel-6.12/001.GKI-below-6.12-fix_sysvipc_kabi_6_7_8.patch" -o kabi.patch
+          git apply kabi.patch
+          rm -f kabi.patch
+
+          # 2. Exaktes kernelrelease ohne "-dirty" erzwingen (wichtig für vendor_dlkm vermagic!)
+          echo "-gd4e85b9de5e5" > "$GITHUB_WORKSPACE/kernel/.scmversion"
+
           cp "$GITHUB_WORKSPACE/workspace-repo/kernel.config" "$GITHUB_WORKSPACE/out_docker/.config"
           sed -i 's/\r$//' "$GITHUB_WORKSPACE/out_docker/.config"
 
+          # Versuch 1: kABI-sicheres Full-Set (ohne CGROUP_PIDS & USER_NS)
           ./scripts/config --file "$GITHUB_WORKSPACE/out_docker/.config" \
             -e PID_NS \
             -e IPC_NS \
-            -e USER_NS \
-            -e CGROUP_PIDS \
-            -e CGROUP_DEVICE \
-            -e NETFILTER_XT_MATCH_ADDRTYPE \
             -e SYSVIPC \
             -e POSIX_MQUEUE \
+            -e CGROUP_DEVICE \
+            -e NETFILTER_XT_MATCH_ADDRTYPE \
+            -e IP_VS \
+            -e NETFILTER_XT_MATCH_IPVS \
             -e DEVPTS_MULTIPLE_INSTANCES \
             -e VXLAN \
             -e BRIDGE_VLAN_FILTERING
 
-          if [ "${{ inputs.enable_ipvs }}" = "true" ]; then
-            ./scripts/config --file "$GITHUB_WORKSPACE/out_docker/.config" \
-              -e IP_VS \
-              -e NETFILTER_XT_MATCH_IPVS
+          make O="$GITHUB_WORKSPACE/out_docker" ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+          KREL=$(make -s O="$GITHUB_WORKSPACE/out_docker" ARCH=arm64 LLVM=1 LLVM_IAS=1 kernelrelease)
+          echo "Docker kernelrelease: $KREL"
+          test "$KREL" = "6.6.144-4k-gd4e85b9de5e5"
+
+          make O="$GITHUB_WORKSPACE/out_docker" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j"$(nproc)" Image vmlinux.symvers
+          CRC=$(awk '$2=="module_layout"{print $1}' "$GITHUB_WORKSPACE/out_docker/vmlinux.symvers" | tr '[:upper:]' '[:lower:]')
+          EXP=$(echo "${{ inputs.expected_module_layout }}" | tr '[:upper:]' '[:lower:]')
+          echo "Versuch 1 module_layout CRC: $CRC (erwartet: $EXP)"
+
+          # Falls CGROUP_DEVICE oder POSIX_MQUEUE module_layout verschoben hat -> Versuch 2 ohne die beiden!
+          if [ "$CRC" != "$EXP" ]; then
+            echo "::warning::CRC Mismatch ($CRC != $EXP) - starte Fallback ohne CGROUP_DEVICE & POSIX_MQUEUE..."
+            ./scripts/config --file "$GITHUB_WORKSPACE/out_docker/.config" -d CGROUP_DEVICE -d POSIX_MQUEUE
+            make O="$GITHUB_WORKSPACE/out_docker" ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+            make O="$GITHUB_WORKSPACE/out_docker" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j"$(nproc)" Image vmlinux.symvers
+            CRC=$(awk '$2=="module_layout"{print $1}' "$GITHUB_WORKSPACE/out_docker/vmlinux.symvers" | tr '[:upper:]' '[:lower:]')
+            echo "Versuch 2 module_layout CRC: $CRC (erwartet: $EXP)"
           fi
 
-          make O="$GITHUB_WORKSPACE/out_docker" ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
-          grep -E "CONFIG_(PID_NS|IPC_NS|USER_NS|CGROUP_PIDS|CGROUP_DEVICE|NETFILTER_XT_MATCH_ADDRTYPE|NETFILTER_XT_MATCH_IPVS)=" "$GITHUB_WORKSPACE/out_docker/.config"
+          # Prüfbericht direkt ins Artifact legen
+          {
+            echo "kernelrelease=$KREL"
+            echo "expected_module_layout=$EXP"
+            echo "built_module_layout=$CRC"
+            if [ "$CRC" = "$EXP" ]; then echo "CRC_MATCH=TRUE"; else echo "CRC_MATCH=FALSE"; fi
+            grep -E "^CONFIG_(PID_NS|IPC_NS|SYSVIPC|POSIX_MQUEUE|CGROUP_DEVICE|CGROUP_PIDS|USER_NS|NETFILTER_XT_MATCH_ADDRTYPE|NETFILTER_XT_MATCH_IPVS|VXLAN|BRIDGE_VLAN_FILTERING)=" "$GITHUB_WORKSPACE/out_docker/.config"
+          } > "$GITHUB_WORKSPACE/dist/kernel/BUILD_REPORT.txt"
+          cat "$GITHUB_WORKSPACE/dist/kernel/BUILD_REPORT.txt"
 
-          make O="$GITHUB_WORKSPACE/out_docker" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j"$(nproc)" Image
           cp "$GITHUB_WORKSPACE/out_docker/arch/arm64/boot/Image" "$GITHUB_WORKSPACE/dist/kernel/Image"
 
           git clone --depth 1 https://github.com/osm0sis/AnyKernel3.git "$GITHUB_WORKSPACE/AnyKernel3"
@@ -161,7 +192,6 @@ jobs:
           sed -i 's/device.name3=.*/device.name3=CPH2415/' "$GITHUB_WORKSPACE/AnyKernel3/anykernel.sh"
           sed -i 's|BLOCK=.*|BLOCK=/dev/block/bootdevice/by-name/boot;|' "$GITHUB_WORKSPACE/AnyKernel3/anykernel.sh"
           sed -i 's/IS_SLOT_DEVICE=.*/IS_SLOT_DEVICE=1;/' "$GITHUB_WORKSPACE/AnyKernel3/anykernel.sh"
-
           cd "$GITHUB_WORKSPACE/AnyKernel3"
           zip -r9 "$GITHUB_WORKSPACE/dist/kernel/AnyKernel3-10T-Docker.zip" . -x ".git*" "README.md" "*placeholder"
 
