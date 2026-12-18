@@ -8,10 +8,10 @@ on:
         required: true
         type: choice
         options:
+          - anykernel
           - both
           - lkm4ctr
-          - anykernel
-        default: both
+        default: anykernel
       kernel_repo:
         description: "Kernel-Repo (owner/name)"
         required: true
@@ -93,7 +93,6 @@ jobs:
         run: |
           mkdir -p "$GITHUB_WORKSPACE/dist/modules"
 
-          # 1. xt_addrtype.ko
           mkdir -p "$GITHUB_WORKSPACE/xt_addrtype"
           cp "$GITHUB_WORKSPACE/kernel/net/netfilter/xt_addrtype.c" "$GITHUB_WORKSPACE/xt_addrtype/"
           echo 'obj-m := xt_addrtype.o' > "$GITHUB_WORKSPACE/xt_addrtype/Kbuild"
@@ -103,7 +102,6 @@ jobs:
                modules -j"$(nproc)"
           cp "$GITHUB_WORKSPACE/xt_addrtype/xt_addrtype.ko" "$GITHUB_WORKSPACE/dist/modules/"
 
-          # 2. lkm4ctr.ko mit backing_file_open(file, ...)-Fix für diesen 6.6.144-Kernel
           git clone --depth 1 https://github.com/cyanmint/lkm4ctr.git "$GITHUB_WORKSPACE/lkm4ctr"
           sed -i 's/backing_file_open(&file->f_path,/backing_file_open(file,/g' \
             "$GITHUB_WORKSPACE/lkm4ctr/vendor/fs/overlayfs/file.c"
@@ -121,18 +119,41 @@ jobs:
       # ========================================================================
       # PFAD B: kABI-sicherer Docker-Kernel mit automatischem module_layout-Gate
       # ========================================================================
-      - name: Apply Droidspaces SYSVIPC kABI patch + build & verify module_layout CRC
+      - name: Apply SYSVIPC kABI patch + build & verify module_layout CRC
         if: inputs.build_mode == 'anykernel' || inputs.build_mode == 'both'
         run: |
           mkdir -p "$GITHUB_WORKSPACE/out_docker" "$GITHUB_WORKSPACE/dist/kernel"
           cd "$GITHUB_WORKSPACE/kernel"
 
-          # 1. Droidspaces 001 SYSVIPC kABI-Patch anwenden
-          curl -fL "https://raw.githubusercontent.com/ravindu644/Droidspaces-OSS/main/Documentation/resources/kernel-patches/GKI/below-kernel-6.12/001.GKI-below-6.12-fix_sysvipc_kabi_6_7_8.patch" -o kabi.patch
-          git apply kabi.patch
-          rm -f kabi.patch
+          # 1. Kontextsicherer Python-Patch auf include/linux/sched.h (SYSVIPC -> KABI_RESERVE 6..8)
+          python3 - << 'PYEOF'
+          import re, pathlib
+          p = pathlib.Path("include/linux/sched.h")
+          txt = p.read_text()
 
-          # 2. Exaktes kernelrelease ohne "-dirty" erzwingen (wichtig für vendor_dlkm vermagic!)
+          pat1 = r'#ifdef CONFIG_SYSVIPC\s+struct sysv_sem\s+sysvsem;\s+struct sysv_shm\s+sysvshm;\s+#endif'
+          rep1 = '#ifdef CONFIG_SYSVIPC\n\t// struct sysv_sem sysvsem;\n\t// struct sysv_shm sysvshm;\n#endif'
+          txt, n1 = re.subn(pat1, rep1, txt, count=1)
+
+          pat2 = r'ANDROID_KABI_RESERVE\(6\);\s+ANDROID_KABI_RESERVE\(7\);\s+ANDROID_KABI_RESERVE\(8\);'
+          rep2 = (
+              '#ifdef CONFIG_SYSVIPC\n'
+              '\tANDROID_KABI_USE(6, struct sysv_sem sysvsem);\n'
+              '\t_ANDROID_KABI_REPLACE(ANDROID_KABI_RESERVE(7); ANDROID_KABI_RESERVE(8), struct sysv_shm sysvshm);\n'
+              '#else\n'
+              '\tANDROID_KABI_RESERVE(6);\n'
+              '\tANDROID_KABI_RESERVE(7);\n'
+              '\tANDROID_KABI_RESERVE(8);\n'
+              '#endif'
+          )
+          txt, n2 = re.subn(pat2, rep2, txt, count=1)
+
+          assert n1 == 1 and n2 == 1, f"Patch mismatch: n1={n1}, n2={n2}"
+          p.write_text(txt)
+          print("SYSVIPC kABI patch successfully applied to include/linux/sched.h!")
+          PYEOF
+
+          # 2. Exaktes kernelrelease ohne "-dirty" erzwingen
           echo "-gd4e85b9de5e5" > "$GITHUB_WORKSPACE/kernel/.scmversion"
 
           cp "$GITHUB_WORKSPACE/workspace-repo/kernel.config" "$GITHUB_WORKSPACE/out_docker/.config"
@@ -162,7 +183,7 @@ jobs:
           EXP=$(echo "${{ inputs.expected_module_layout }}" | tr '[:upper:]' '[:lower:]')
           echo "Versuch 1 module_layout CRC: $CRC (erwartet: $EXP)"
 
-          # Falls CGROUP_DEVICE oder POSIX_MQUEUE module_layout verschoben hat -> Versuch 2 ohne die beiden!
+          # Falls CGROUP_DEVICE oder POSIX_MQUEUE module_layout verschoben hat -> Fallback ohne die beiden!
           if [ "$CRC" != "$EXP" ]; then
             echo "::warning::CRC Mismatch ($CRC != $EXP) - starte Fallback ohne CGROUP_DEVICE & POSIX_MQUEUE..."
             ./scripts/config --file "$GITHUB_WORKSPACE/out_docker/.config" -d CGROUP_DEVICE -d POSIX_MQUEUE
@@ -172,7 +193,6 @@ jobs:
             echo "Versuch 2 module_layout CRC: $CRC (erwartet: $EXP)"
           fi
 
-          # Prüfbericht direkt ins Artifact legen
           {
             echo "kernelrelease=$KREL"
             echo "expected_module_layout=$EXP"
