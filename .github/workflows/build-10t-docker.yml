@@ -178,8 +178,10 @@ jobs:
           echo "Docker kernelrelease: $KREL"
           test "$KREL" = "6.6.144-4k-gd4e85b9de5e5"
 
-          make O="$GITHUB_WORKSPACE/out_docker" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j"$(nproc)" Image vmlinux.symvers
-          CRC=$(awk '$2=="module_layout"{print $1}' "$GITHUB_WORKSPACE/out_docker/vmlinux.symvers" | tr '[:upper:]' '[:lower:]')
+          make O="$GITHUB_WORKSPACE/out_docker" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j"$(nproc)" Image
+          CRC=""
+          [ -f "$GITHUB_WORKSPACE/out_docker/vmlinux.symvers" ] && CRC=$(awk '$2=="module_layout"{print tolower($1)}' "$GITHUB_WORKSPACE/out_docker/vmlinux.symvers")
+          [ -z "$CRC" ] && CRC=$(llvm-nm "$GITHUB_WORKSPACE/out_docker/vmlinux" | awk '$3=="__crc_module_layout"{s=tolower($1); print "0x" substr(s, length(s)-7)}')
           EXP=$(echo "${{ inputs.expected_module_layout }}" | tr '[:upper:]' '[:lower:]')
           echo "Versuch 1 module_layout CRC: $CRC (erwartet: $EXP)"
 
@@ -188,8 +190,10 @@ jobs:
             echo "::warning::CRC Mismatch ($CRC != $EXP) - starte Fallback ohne CGROUP_DEVICE & POSIX_MQUEUE..."
             ./scripts/config --file "$GITHUB_WORKSPACE/out_docker/.config" -d CGROUP_DEVICE -d POSIX_MQUEUE
             make O="$GITHUB_WORKSPACE/out_docker" ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
-            make O="$GITHUB_WORKSPACE/out_docker" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j"$(nproc)" Image vmlinux.symvers
-            CRC=$(awk '$2=="module_layout"{print $1}' "$GITHUB_WORKSPACE/out_docker/vmlinux.symvers" | tr '[:upper:]' '[:lower:]')
+            make O="$GITHUB_WORKSPACE/out_docker" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j"$(nproc)" Image
+            CRC=""
+          [ -f "$GITHUB_WORKSPACE/out_docker/vmlinux.symvers" ] && CRC=$(awk '$2=="module_layout"{print tolower($1)}' "$GITHUB_WORKSPACE/out_docker/vmlinux.symvers")
+          [ -z "$CRC" ] && CRC=$(llvm-nm "$GITHUB_WORKSPACE/out_docker/vmlinux" | awk '$3=="__crc_module_layout"{s=tolower($1); print "0x" substr(s, length(s)-7)}')
             echo "Versuch 2 module_layout CRC: $CRC (erwartet: $EXP)"
           fi
 
